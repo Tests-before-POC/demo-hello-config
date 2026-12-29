@@ -1,0 +1,35 @@
+# One application per envs/<env>/image.yaml. The file is created by the first promotion,
+# so an environment appears only when something has been promoted to it.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: hello-service
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - git:
+        repoURL: https://github.com/Tests-before-POC/demo-hello-config.git
+        revision: main
+        files: [{ path: "envs/*/image.yaml" }]
+  template:
+    metadata:
+      name: "hello-{{ .path.basename }}"
+    spec:
+      project: default
+      source:
+        repoURL: https://github.com/Tests-before-POC/demo-hello-config.git
+        targetRevision: main
+        path: chart
+        helm:
+          valueFiles:
+            - ../base/values.yaml
+            - "../envs/{{ .path.basename }}/values.yaml"
+            - "../envs/{{ .path.basename }}/image.yaml"
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: "hello-{{ .path.basename }}"
+      syncPolicy:
+        automated: { prune: true, selfHeal: true }
+        syncOptions: [CreateNamespace=true]

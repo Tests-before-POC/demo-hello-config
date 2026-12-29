@@ -1,0 +1,90 @@
+# Stand-in for a permanent cluster: every run starts a fresh Kubernetes (kind) with Argo CD,
+# lets Argo CD pull the desired state from main and proves that the right build is running.
+name: deploy
+on:
+  push:
+    branches: [main]
+    paths: ["envs/**", "base/**", "chart/**", "argocd/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+  id-token: write
+
+concurrency:
+  group: deploy
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      ARGOCD_VERSION: v3.6.7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: main, persist-credentials: false }
+      - id: envs
+        run: |
+          LIST=$(find envs -name image.yaml | cut -d/ -f2 | sort | tr '\n' ' ')
+          echo "list=$LIST" >> "$GITHUB_OUTPUT"
+          [ -n "$LIST" ] || echo "Nothing promoted yet" >> "$GITHUB_STEP_SUMMARY"
+      - if: steps.envs.outputs.list != ''
+        uses: Tests-before-POC/platform-workflows/.github/actions/registry-login@v1
+        with:
+          cloudsmith-org: ${{ vars.CLOUDSMITH_ORG }}
+          cloudsmith-service: ${{ vars.CLOUDSMITH_SVC_READER }}
+          github-token: ${{ github.token }}
+      - if: steps.envs.outputs.list != ''
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with: { cluster_name: poc, wait: 120s }
+      - name: Install Argo CD
+        if: steps.envs.outputs.list != ''
+        run: |
+          kubectl create namespace argocd
+          kubectl apply -n argocd --server-side -f "https://raw.githubusercontent.com/argoproj/argo-cd/$ARGOCD_VERSION/manifests/install.yaml" > /dev/null
+          kubectl -n argocd rollout status deploy/argocd-repo-server deploy/argocd-applicationset-controller --timeout=240s
+          kubectl -n argocd rollout status statefulset/argocd-application-controller --timeout=240s
+      - name: Give the cluster read access to Git and the registry
+        if: steps.envs.outputs.list != ''
+        env:
+          ENVS: ${{ steps.envs.outputs.list }}
+          TOKEN: ${{ github.token }}
+        run: |
+          kubectl -n argocd create secret generic config-repo \
+            --from-literal=type=git --from-literal=url="https://github.com/$GITHUB_REPOSITORY.git" \
+            --from-literal=username=x-access-token --from-literal=password="$TOKEN"
+          kubectl -n argocd label secret config-repo argocd.argoproj.io/secret-type=repository
+          for e in $ENVS; do
+            kubectl create namespace "hello-$e"
+            kubectl -n "hello-$e" create secret generic registry-pull --type=kubernetes.io/dockerconfigjson \
+              --from-file=.dockerconfigjson="$HOME/.docker/config.json"
+          done
+          kubectl apply -f argocd/applicationset.yaml
+      - name: Wait for Argo CD and smoke test each environment
+        if: steps.envs.outputs.list != ''
+        env:
+          ENVS: ${{ steps.envs.outputs.list }}
+        run: |
+          printf '%s\n' "| Environment | Argo CD | Running commit |" "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          port=18080
+          for e in $ENVS; do
+            timeout 60 bash -c "until kubectl -n argocd get application hello-$e >/dev/null 2>&1; do sleep 2; done"
+            kubectl -n argocd wait "application/hello-$e" --for=jsonpath='{.status.sync.status}'=Synced --timeout=180s
+            kubectl -n argocd wait "application/hello-$e" --for=jsonpath='{.status.health.status}'=Healthy --timeout=240s
+            port=$((port + 1))
+            kubectl -n "hello-$e" port-forward svc/hello-service "$port:80" > /dev/null &
+            BODY=$(curl -sf --retry 10 --retry-delay 1 --retry-connrefused "http://localhost:$port/hello")
+            WANT=$(sed -n 's/^  commit: //p' "envs/$e/image.yaml")
+            echo "$BODY"
+            jq -e --arg c "$WANT" --arg e "$e" '.commit == $c and .environment == $e' <<< "$BODY" > /dev/null \
+              || { echo "::error::$e does not run commit $WANT"; exit 1; }
+            echo "| $e | Synced, Healthy | \`${WANT::7}\` |" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl -n argocd get applications -o wide || true
+          kubectl -n argocd get applications -o jsonpath='{range .items[*]}{.metadata.name}{": "}{.status.conditions}{"\n"}{end}' || true
+          kubectl get pods -A || true
+          kubectl get events -A --sort-by=.lastTimestamp | tail -30 || true

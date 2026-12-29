@@ -1,0 +1,43 @@
+name: validate
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: read
+  id-token: write
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0, persist-credentials: false }
+      - id: login
+        uses: Tests-before-POC/platform-workflows/.github/actions/registry-login@v1
+        with:
+          cloudsmith-org: ${{ vars.CLOUDSMITH_ORG }}
+          cloudsmith-service: ${{ vars.CLOUDSMITH_SVC_READER }}
+          github-token: ${{ github.token }}
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with: { version: v3.22.2 }
+      - run: pip install --quiet pyyaml==6.0.3
+      - name: Policy
+        env:
+          BASE: ${{ steps.login.outputs.base }}
+        run: |
+          python -m unittest discover -s policy
+          python policy/check.py "$BASE"
+      - name: Provenance of every changed image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git diff --name-only --diff-filter=AM origin/main...HEAD -- 'envs/*/image.yaml' | while read -r f; do
+            repo=$(sed -n 's/^  repository: //p' "$f"); digest=$(sed -n 's/^  digest: //p' "$f"); commit=$(sed -n 's/^  commit: //p' "$f")
+            echo "== $f"
+            gh attestation verify "oci://$repo@$digest" --repo "$GITHUB_REPOSITORY_OWNER/demo-hello-service" \
+              --signer-workflow "$GITHUB_REPOSITORY_OWNER/platform-workflows/.github/workflows/java-maven.yml" \
+              --source-digest "$commit"
+          done
