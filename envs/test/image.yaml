@@ -1,4 +1,4 @@
 image:
   repository: ghcr.io/tests-before-poc/demo-container-dev/hello-service
-  digest: sha256:c1ad44574039bcf9a15924be20686a1ac0279a2472e27bb8aa3b760fbe92e891
-  commit: 895eb8474e35575d927ef50a4dcca67bb2234e92
+  digest: sha256:188b6b65509e72ecc9f1c3cee835c2fd36f7099e1578c6c6e268c0925a27f91b
+  commit: fd51e1f454cfe5b3fd069993c0a59b10bbbd8f0d
