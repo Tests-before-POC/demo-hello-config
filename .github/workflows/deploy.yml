@@ -21,6 +21,7 @@ jobs:
     timeout-minutes: 20
     env:
       ARGOCD_VERSION: v3.6.7
+      REDIS_IMAGE: mirror.gcr.io/library/redis@sha256:ef216d85ec44f4fdf7c0e6df2d1757a4734ed32fbb278cabd3181b5a27353b79 # 8.10.1-alpine
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { ref: main, persist-credentials: false }
@@ -42,8 +43,12 @@ jobs:
         if: steps.envs.outputs.list != ''
         run: |
           kubectl create namespace argocd
-          kubectl apply -n argocd --server-side -f "https://raw.githubusercontent.com/argoproj/argo-cd/$ARGOCD_VERSION/manifests/install.yaml" > /dev/null
-          kubectl -n argocd rollout status deploy/argocd-repo-server deploy/argocd-applicationset-controller --timeout=240s
+          # public.ecr.aws limits anonymous pulls (429) on shared runners. The mirror serves the same digest.
+          curl -sfL --retry 3 "https://raw.githubusercontent.com/argoproj/argo-cd/$ARGOCD_VERSION/manifests/install.yaml" \
+            | sed "s#public.ecr.aws/docker/library/redis:[^ ]*#$REDIS_IMAGE#" > "$RUNNER_TEMP/argocd.yaml"
+          grep -q "image: $REDIS_IMAGE" "$RUNNER_TEMP/argocd.yaml" || { echo "::error::Redis image not found in the Argo CD manifest"; exit 1; }
+          kubectl apply -n argocd --server-side -f "$RUNNER_TEMP/argocd.yaml" > /dev/null
+          kubectl -n argocd rollout status deploy/argocd-redis deploy/argocd-repo-server deploy/argocd-applicationset-controller --timeout=240s
           kubectl -n argocd rollout status statefulset/argocd-application-controller --timeout=240s
       - name: Give the cluster read access to Git and the registry
         if: steps.envs.outputs.list != ''
@@ -86,5 +91,6 @@ jobs:
         run: |
           kubectl -n argocd get applications -o wide || true
           kubectl -n argocd get applications -o jsonpath='{range .items[*]}{.metadata.name}{": "}{.status.conditions}{"\n"}{end}' || true
+          kubectl -n argocd get applicationset hello-service -o jsonpath='{.status.conditions}' || true
           kubectl get pods -A || true
           kubectl get events -A --sort-by=.lastTimestamp | tail -30 || true
